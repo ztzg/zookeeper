@@ -647,6 +647,20 @@ ZOOAPI zhandle_t *zookeeper_init_sasl(const char *host, watcher_fn fn,
   int recv_timeout, const clientid_t *clientid, void *context, int flags,
   log_callback_fn log_callback, zoo_sasl_params_t *sasl_params);
 
+#ifdef HAVE_OPENSSL_H
+/**
+ * \brief create a handle to communicate with zookeeper.
+ *
+ * This function combines \ref zookeeper_init_ssl and \ref
+ * zookeeper_init_sasl.  After a successful authentication, the
+ * connection has credentials in the \c x509 and \c sasl schemes.
+ */
+ZOOAPI zhandle_t *zookeeper_init_sasl_over_ssl(const char *host,
+  const char *cert, watcher_fn fn, int recv_timeout,
+  const clientid_t *clientid, void *context, int flags,
+  log_callback_fn log_callback, zoo_sasl_params_t *sasl_params);
+#endif /* HAVE_OPENSSL_H */
+
 /**
  * \brief allocates and initializes a basic array of Cyrus SASL callbacks.
  *

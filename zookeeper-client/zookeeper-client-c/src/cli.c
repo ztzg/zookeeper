@@ -908,7 +908,6 @@ int main(int argc, char **argv) {
                 "$ %s --mechlist DIGEST-MD5 --user bob --password-file bob.secret --server-fqdn zk-sasl-md5 -h ...\n"
                 "$ %s --mechlist GSSAPI --user bob --realm BOBINC.COM -h ...\n"
                 "Notes:\n"
-                "  * SASL and SSL support are currently incompatible (ZOOKEEPER-3482);\n"
                 "  * SASL parameters map to Cyrus SASL's _new/_start APIs and callbacks;\n"
                 "  * DIGEST-MD5 requires '--server-fqdn zk-sasl-md5' for historical reasons.\n"
                 "  * Passwords are obtained via the obsolete 'getpass()' if not provided via '--password-file'.\n"
@@ -963,11 +962,6 @@ int main(int argc, char **argv) {
         zoo_sasl_params_t sasl_params = { 0 };
         int sr;
 
-        if (cert) {
-            fprintf(stderr, "SASL and SSL support are currently incompatible (ZOOKEEPER-3482); exiting.\n");
-            return 1;
-        }
-
         sr = sasl_client_init(NULL);
         if (sr != SASL_OK) {
             fprintf(stderr, "Unable to initialize SASL library: %s\n",
@@ -981,8 +975,15 @@ int main(int argc, char **argv) {
         sasl_params.callbacks = zoo_sasl_make_basic_callbacks(user, realm,
             passwordFile);
 
-        zh = zookeeper_init_sasl(hostPort, watcher, 30000, &myid, NULL, flags,
-            NULL, &sasl_params);
+        if (!cert) {
+            zh = zookeeper_init_sasl(hostPort, watcher, 30000, &myid, NULL, flags,
+                NULL, &sasl_params);
+        } else {
+#ifdef HAVE_OPENSSL_H
+            zh = zookeeper_init_sasl_over_ssl(hostPort, cert, watcher, 30000, &myid, NULL, flags,
+                NULL, &sasl_params);
+#endif /* HAVE_OPENSSL_H */
+        }
 
         if (!zh) {
             return errno;

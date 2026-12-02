@@ -1469,6 +1469,21 @@ zhandle_t *zookeeper_init_sasl(const char *host, watcher_fn watcher,
 {
     return zookeeper_init_internal(host, watcher, recv_timeout, clientid, context, flags, log_callback, NULL, sasl_params);
 }
+
+#ifdef HAVE_OPENSSL_H
+zhandle_t *zookeeper_init_sasl_over_ssl(const char *host, const char *cert, watcher_fn watcher,
+        int recv_timeout, const clientid_t *clientid, void *context, int flags,
+        log_callback_fn log_callback, zoo_sasl_params_t *sasl_params)
+{
+    zcert_t zcert;
+    zcert.certstr = strdup(cert);
+    zcert.ca = strtok(zcert.certstr, ",");
+    zcert.cert = strtok(NULL, ",");
+    zcert.key = strtok(NULL, ",");
+    zcert.passwd = strtok(NULL, ",");
+    return zookeeper_init_internal(host, watcher, recv_timeout, clientid, context, flags, log_callback, &zcert, sasl_params);
+}
+#endif /* HAVE_OPENSSL_H */
 #endif /* HAVE_CYRUS_SASL_H */
 
 /**
