@@ -23,7 +23,7 @@
   <parent>
     <groupId>org.apache.zookeeper</groupId>
     <artifactId>zookeeper-contrib</artifactId>
-    <version>3.9.5</version>
+    <version>3.9.7</version>
   </parent>
 
   <groupId>org.apache.zookeeper</groupId>
@@ -81,6 +81,7 @@
     <dependency>
       <groupId>org.jline</groupId>
       <artifactId>jline</artifactId>
+      <classifier>jdk8</classifier>
     </dependency>
     <dependency>
       <groupId>io.dropwizard.metrics</groupId>

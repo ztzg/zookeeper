@@ -94,4 +94,9 @@ public class SslQuorumAuthServer implements QuorumAuthServer {
             throw new IOException("No authorization: '" + princName + "'");
         }
     }
+
+    @Override
+    public void shutdown() {
+        // no-op
+    }
 }

@@ -23,9 +23,11 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
@@ -514,14 +516,25 @@ public class DataTree {
         // now check if its one of the zookeeper node child
         if (parentName.startsWith(procZookeeper)) {
             if (parentName.startsWith(quotaZookeeper)) {
-                // now check if it's the limit node
-                if (Quotas.limitNode.equals(childName)) {
-                    // this is the limit node
-                    // get the parent and add it to the trie
-                    pTrie.addPath(Quotas.trimQuotaPath(parentName));
-                }
-                if (Quotas.statNode.equals(childName)) {
-                    updateQuotaForPath(Quotas.trimQuotaPath(parentName));
+                boolean isLimitNode = Quotas.limitNode.equals(childName);
+                boolean isStatNode = Quotas.statNode.equals(childName);
+                if (isLimitNode || isStatNode) {
+                    // The quota namespace between /zookeeper/quota and the
+                    // limit/stat node must be non-empty. A limit/stat node created
+                    // directly under /zookeeper/quota trims to "", and
+                    // PathTrie.addPath("") throws, killing the SyncRequestProcessor
+                    // critical thread on the apply path (and unbootable on replay).
+                    String quotaPrefix = Quotas.trimQuotaPath(parentName);
+                    if (quotaPrefix.isEmpty()) {
+                        LOG.warn("Ignoring quota {} node with empty namespace under {}",
+                                isLimitNode ? "limit" : "stat", parentName);
+                    } else if (isLimitNode) {
+                        // this is the limit node
+                        // get the parent and add it to the trie
+                        pTrie.addPath(quotaPrefix);
+                    } else {
+                        updateQuotaForPath(quotaPrefix);
+                    }
                 }
             } else if (parentName.startsWith(ACLs.ZOOKEEPER_ACL_PATH)) {
                 if (ACLs.ZOOKEEPER_ACL_CONSTRAINTS_NAME.equals(childName)) {
@@ -610,12 +623,25 @@ public class DataTree {
         }
 
         if (parentName.startsWith(procZookeeper)) {
-            if (Quotas.limitNode.equals(childName)) {
-                // delete the node in the trie.
-                // we need to update the trie as well
-                pTrie.deletePath(Quotas.trimQuotaPath(parentName));
-            } else if (ACLs.ZOOKEEPER_ACL_CONSTRAINTS_NAME.equals(childName)) {
-                aclConstraintsPrefixes.deletePath(ACLs.trimConstraintsPath(parentName));
+            // Only limit nodes actually under /zookeeper/quota are ever registered
+            // in the path trie (createNode uses the same prefix). Mirror that prefix
+            // here — using the wider /zookeeper prefix let a stray zookeeper_limits
+            // node elsewhere under /zookeeper reach trimQuotaPath and throw
+            // StringIndexOutOfBoundsException on the apply path. The empty-namespace
+            // case (node directly under /zookeeper/quota) is skipped too, since
+            // deletePath("") would likewise throw.
+            if (parentName.startsWith(quotaZookeeper)) {
+                if (Quotas.limitNode.equals(childName)) {
+                    String quotaPrefix = Quotas.trimQuotaPath(parentName);
+                    if (!quotaPrefix.isEmpty()) {
+                        // delete the node in the trie; we need to update the trie as well
+                        pTrie.deletePath(quotaPrefix);
+                    }
+                }
+            } else if (parentName.startsWith(ACLs.ZOOKEEPER_ACL_PATH)) {
+                if (ACLs.ZOOKEEPER_ACL_CONSTRAINTS_NAME.equals(childName)) {
+                    aclConstraintsPrefixes.deletePath(ACLs.trimConstraintsPath(parentName));
+                }
             }
         }
 
@@ -1373,8 +1399,15 @@ public class DataTree {
                 // get the real node and update
                 // the count and the bytes
                 String realPath = path.substring(Quotas.quotaZookeeper.length(), path.indexOf(endString));
-                updateQuotaForPath(realPath);
-                this.pTrie.addPath(realPath);
+                // A limit node directly under /zookeeper/quota yields an empty
+                // realPath; pTrie.addPath("") throws and aborts startup while
+                // rebuilding the trie from a snapshot. Skip such stray nodes.
+                if (!realPath.isEmpty()) {
+                    updateQuotaForPath(realPath);
+                    this.pTrie.addPath(realPath);
+                } else {
+                    LOG.warn("Ignoring quota limit node with empty namespace: {}", path);
+                }
             }
             return;
         }
@@ -1436,29 +1469,44 @@ public class DataTree {
      * @throws IOException
      */
     void serializeNode(OutputArchive oa, StringBuilder path) throws IOException {
-        String pathString = path.toString();
-        DataNode node = getNode(pathString);
-        if (node == null) {
-            return;
-        }
-        String[] children;
-        DataNode nodeCopy;
-        synchronized (node) {
-            StatPersisted statCopy = new StatPersisted();
-            statCopy.copyFrom(node.stat);
-            //we do not need to make a copy of node.data because the contents
-            //are never changed
-            nodeCopy = new DataNode(node.data, node.acl, statCopy);
-            children = node.getChildren().toArray(new String[0]);
-        }
-        serializeNodeData(oa, pathString, nodeCopy);
-        path.append('/');
-        int off = path.length();
-        for (String child : children) {
-            // Since this is single buffer being reused, we need to truncate the previous bytes of string.
-            path.delete(off, Integer.MAX_VALUE);
-            path.append(child);
-            serializeNode(oa, path);
+        // Iterative, explicit-stack pre-order traversal of the subtree rooted
+        // at `path`. This was previously written as recursion with one frame
+        // per znode level, which does not scale to very deep trees; walking the
+        // tree with a heap-allocated stack removes the dependency on tree depth.
+        //
+        // The traversal order (pre-order, children in the same order as
+        // before), the per-node locking, and the emitted records are unchanged,
+        // so the produced snapshot bytes are identical and the on-disk format is
+        // unchanged. The explicit stack holds at most the unvisited frontier of
+        // the tree (a single entry for a chain), all of which the in-memory
+        // DataTree already holds.
+        Deque<String> pathStack = new ArrayDeque<>();
+        pathStack.push(path.toString());
+        while (!pathStack.isEmpty()) {
+            String pathString = pathStack.pop();
+            DataNode node = getNode(pathString);
+            if (node == null) {
+                continue;
+            }
+            String[] children;
+            DataNode nodeCopy;
+            synchronized (node) {
+                StatPersisted statCopy = new StatPersisted();
+                statCopy.copyFrom(node.stat);
+                //we do not need to make a copy of node.data because the contents
+                //are never changed
+                nodeCopy = new DataNode(node.data, node.acl, statCopy);
+                children = node.getChildren().toArray(new String[0]);
+            }
+            // Must be called outside the node lock: writeRecord can block for a
+            // long time and holding the lock would stall writers (ZOOKEEPER-2201).
+            serializeNodeData(oa, pathString, nodeCopy);
+            // Push children in reverse so that, popped from this LIFO stack,
+            // they are visited in the same order as the previous recursion.
+            String childPathPrefix = pathString + "/";
+            for (int i = children.length - 1; i >= 0; i--) {
+                pathStack.push(childPathPrefix + children[i]);
+            }
         }
     }
 
@@ -1637,9 +1685,9 @@ public class DataTree {
         for (String path : dataWatches) {
             DataNode node = getNode(path);
             if (node == null) {
-                watcher.process(new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path), null);
             } else if (node.stat.getMzxid() > relativeZxid) {
-                watcher.process(new WatchedEvent(EventType.NodeDataChanged, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeDataChanged, KeeperState.SyncConnected, path), new ArrayList<>(getACL(node)));
             } else {
                 this.dataWatches.addWatch(path, watcher);
             }
@@ -1647,7 +1695,7 @@ public class DataTree {
         for (String path : existWatches) {
             DataNode node = getNode(path);
             if (node != null) {
-                watcher.process(new WatchedEvent(EventType.NodeCreated, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeCreated, KeeperState.SyncConnected, path), new ArrayList<>(getACL(node)));
             } else {
                 this.dataWatches.addWatch(path, watcher);
             }
@@ -1655,9 +1703,9 @@ public class DataTree {
         for (String path : childWatches) {
             DataNode node = getNode(path);
             if (node == null) {
-                watcher.process(new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeDeleted, KeeperState.SyncConnected, path), null);
             } else if (node.stat.getPzxid() > relativeZxid) {
-                watcher.process(new WatchedEvent(EventType.NodeChildrenChanged, KeeperState.SyncConnected, path));
+                processWatchEvent(watcher, new WatchedEvent(EventType.NodeChildrenChanged, KeeperState.SyncConnected, path), new ArrayList<>(getACL(node)));
             } else {
                 this.childWatches.addWatch(path, watcher);
             }
@@ -1668,6 +1716,18 @@ public class DataTree {
         }
         for (String path : persistentRecursiveWatches) {
             this.dataWatches.addWatch(path, watcher, WatcherMode.PERSISTENT_RECURSIVE);
+        }
+    }
+
+    /**
+     * Route replayed events through the ACL-aware overload so they get the same
+     * READ check as WatchManager.triggerWatch; acl is null for a deleted node.
+     */
+    private void processWatchEvent(Watcher watcher, WatchedEvent event, List<ACL> acl) {
+        if (watcher instanceof ServerWatcher) {
+            ((ServerWatcher) watcher).process(event, acl);
+        } else {
+            watcher.process(event);
         }
     }
 
